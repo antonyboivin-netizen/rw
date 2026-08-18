@@ -1,0 +1,164 @@
+"use client";
+
+import { useEffect, useState, useCallback } from "react";
+import { useParams, useRouter } from "next/navigation";
+import Link from "next/link";
+import { createClient } from "@/lib/supabase/client";
+import PhotoGallery from "@/components/PhotoGallery";
+import {
+  CATEGORIE_LABELS,
+  CATEGORIE_TYPE_CALCUL,
+  STATUT_RENCONTRE_LABELS,
+  type Meeting,
+  type MeetingMeasurement,
+  type Profile,
+} from "@/lib/types";
+
+export default function RencontreDetailPage() {
+  const params = useParams<{ id: string }>();
+  const router = useRouter();
+  const supabase = createClient();
+
+  const [meeting, setMeeting] = useState<Meeting | null>(null);
+  const [mesures, setMesures] = useState<MeetingMeasurement[]>([]);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [orgId, setOrgId] = useState("");
+  const [resumeEnCours, setResumeEnCours] = useState(false);
+
+  const charger = useCallback(async () => {
+    const { data: userData } = await supabase.auth.getUser();
+    const { data: p } = await supabase.from("profiles").select("*").eq("id", userData.user!.id).single();
+    setProfile(p as Profile);
+    if (p) setOrgId(p.organization_id);
+
+    const { data: m } = await supabase.from("meetings").select("*").eq("id", params.id).single();
+    setMeeting(m as Meeting);
+
+    const { data: mes } = await supabase
+      .from("meeting_measurements")
+      .select("*")
+      .eq("meeting_id", params.id)
+      .order("ordre");
+    setMesures((mes as MeetingMeasurement[]) ?? []);
+  }, [params.id]);
+
+  useEffect(() => {
+    charger();
+  }, [charger]);
+
+  async function resumerAvecIA() {
+    if (!meeting?.notes_brutes) return;
+    setResumeEnCours(true);
+    try {
+      const res = await fetch("/api/ai/resumer-rencontre", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ meetingId: params.id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        charger();
+      } else {
+        alert(data.error ?? "Erreur du résumé IA.");
+      }
+    } finally {
+      setResumeEnCours(false);
+    }
+  }
+
+  if (!meeting || !profile) return null;
+
+  const peutGerer = profile.role === "admin" || profile.role === "gestionnaire";
+
+  return (
+    <div className="max-w-3xl">
+      <div className="flex items-start justify-between gap-4 mb-6">
+        <div>
+          <h1 className="font-display text-2xl text-slate-100">{meeting.client_nom}</h1>
+          <p className="text-slate-500 text-sm mt-1">
+            {new Date(meeting.date_rencontre).toLocaleString("fr-CA")}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="badge border bg-slate-500/10 text-slate-400 border-slate-500/30">
+            {STATUT_RENCONTRE_LABELS[meeting.statut]}
+          </span>
+          {peutGerer && meeting.statut !== "transforme_en_soumission" && (
+            <Link href={`/soumissions/nouvelle?rencontre=${meeting.id}`} className="btn-primary text-sm">
+              Transformer en soumission
+            </Link>
+          )}
+          {meeting.submission_id && (
+            <Link href={`/soumissions/${meeting.submission_id}`} className="btn-secondary text-sm">
+              Voir la soumission
+            </Link>
+          )}
+        </div>
+      </div>
+
+      <div className="grid sm:grid-cols-2 gap-4 mb-6">
+        <div className="card p-5">
+          <p className="label mb-2">Coordonnées</p>
+          <p className="text-sm text-slate-300">{meeting.telephone ?? "—"}</p>
+          <p className="text-sm text-slate-300">{meeting.courriel ?? "—"}</p>
+          <p className="text-sm text-slate-300 mt-1">{meeting.adresse ?? "—"}</p>
+        </div>
+        <div className="card p-5">
+          <p className="label mb-2">Mesures prises</p>
+          {mesures.length === 0 ? (
+            <p className="text-sm text-slate-600">Aucune mesure enregistrée.</p>
+          ) : (
+            <div className="space-y-1">
+              {mesures.map((m) => (
+                <div key={m.id} className="text-sm text-slate-300 flex justify-between">
+                  <span>{CATEGORIE_LABELS[m.categorie]}{m.description ? ` — ${m.description}` : ""}</span>
+                  <span className="text-slate-500">
+                    {CATEGORIE_TYPE_CALCUL[m.categorie] === "lineaire"
+                      ? `${m.longueur_lineaire ?? "?"} ${m.unite_lineaire === "pi" ? "pi" : "m"} lin.`
+                      : CATEGORIE_TYPE_CALCUL[m.categorie] === "surface"
+                      ? `${m.longueur_m ?? "?"} × ${m.largeur_m ?? "?"} m`
+                      : `${m.longueur_m ?? "?"} × ${m.largeur_m ?? "?"} m × ${m.epaisseur_cm ?? "?"} cm`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="card p-5 mb-6">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="font-display text-lg text-slate-100">Notes</h2>
+          {meeting.notes_brutes && (
+            <button onClick={resumerAvecIA} disabled={resumeEnCours} className="btn-secondary text-sm">
+              {resumeEnCours ? "Résumé en cours..." : "✨ Résumer avec l'IA"}
+            </button>
+          )}
+        </div>
+
+        {meeting.notes_resumees && (
+          <div className="mb-4">
+            <p className="label mb-1">Résumé</p>
+            <p className="text-sm text-slate-200 whitespace-pre-wrap">{meeting.notes_resumees}</p>
+          </div>
+        )}
+
+        {meeting.notes_brutes && (
+          <div>
+            <p className="label mb-1">Notes brutes</p>
+            <p className="text-sm text-slate-400 whitespace-pre-wrap">{meeting.notes_brutes}</p>
+          </div>
+        )}
+
+        {!meeting.notes_brutes && !meeting.notes_resumees && (
+          <p className="text-sm text-slate-600">Aucune note.</p>
+        )}
+      </div>
+
+      <div className="card p-5">
+        <h2 className="font-display text-lg text-slate-100 mb-4">Photos</h2>
+        {orgId && <PhotoGallery entityType="rencontre" entityId={params.id} organizationId={orgId} />}
+      </div>
+    </div>
+  );
+}

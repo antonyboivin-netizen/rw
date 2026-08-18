@@ -1,0 +1,342 @@
+"use client";
+
+import { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { createClient } from "@/lib/supabase/client";
+
+export default function NouvelleFacturePage() {
+  return (
+    <Suspense fallback={null}>
+      <NouvelleFacturePageInner />
+    </Suspense>
+  );
+}
+
+interface LigneFacture {
+  cle: string;
+  description: string;
+  quantite: string;
+  unite: string;
+  prixUnitaire: string;
+}
+
+function nouvelleLigne(): LigneFacture {
+  return {
+    cle: Math.random().toString(36).slice(2),
+    description: "",
+    quantite: "1",
+    unite: "unité",
+    prixUnitaire: "",
+  };
+}
+
+function NouvelleFacturePageInner() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const supabase = createClient();
+
+  const [projets, setProjets] = useState<{ id: string; nom: string; client_id: string | null }[]>([]);
+  const [soumissions, setSoumissions] = useState<{ id: string; numero: string }[]>([]);
+  const [locationsMachines, setLocationsMachines] = useState<
+    { id: string; type: string; montant_total: number; machines: { nom: string } | null; fournisseur_nom: string | null }[]
+  >([]);
+
+  const [projectId, setProjectId] = useState(searchParams.get("projet") ?? "");
+  const [clientId, setClientId] = useState<string | null>(null);
+  const [submissionId, setSubmissionId] = useState("");
+  const [dateEcheance, setDateEcheance] = useState("");
+  const [tauxTaxes, setTauxTaxes] = useState("0.14975");
+  const [notes, setNotes] = useState("");
+  const [lignes, setLignes] = useState<LigneFacture[]>([nouvelleLigne()]);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    supabase.from("projects").select("id, nom, client_id").order("created_at", { ascending: false }).then(({ data }) => setProjets(data ?? []));
+  }, []);
+
+  useEffect(() => {
+    if (!projectId) {
+      setSoumissions([]);
+      setLocationsMachines([]);
+      return;
+    }
+    const projet = projets.find((p) => p.id === projectId);
+    setClientId(projet?.client_id ?? null);
+
+    supabase
+      .from("submissions")
+      .select("id, numero")
+      .eq("project_id", projectId)
+      .then(({ data }) => setSoumissions(data ?? []));
+
+    supabase
+      .from("machine_rentals")
+      .select("id, type, montant_total, machines(nom), fournisseur_nom")
+      .eq("project_id", projectId)
+      .then(({ data }) => setLocationsMachines((data as any) ?? []));
+  }, [projectId, projets]);
+
+  async function importerSoumission(id: string) {
+    setSubmissionId(id);
+    if (!id) return;
+    const { data: items } = await supabase
+      .from("submission_items")
+      .select("*")
+      .eq("submission_id", id)
+      .order("ordre");
+
+    if (items && items.length > 0) {
+      const importees: LigneFacture[] = items.map((it) => {
+        const quantite =
+          it.type_calcul === "surface" ? it.superficie_m2 :
+          it.type_calcul === "lineaire" ? it.longueur_lineaire :
+          it.tonnage;
+        const unite =
+          it.type_calcul === "surface" ? "m²" :
+          it.type_calcul === "lineaire" ? (it.unite_lineaire === "pi" ? "pi lin." : "m lin.") :
+          "tonne";
+        return {
+          cle: Math.random().toString(36).slice(2),
+          description: it.description,
+          quantite: String(quantite ?? 0),
+          unite,
+          prixUnitaire: String(it.prix_unitaire ?? 0),
+        };
+      });
+      setLignes(importees);
+    }
+  }
+
+  function ajouterLigneLocation(loc: (typeof locationsMachines)[number]) {
+    setLignes([
+      ...lignes,
+      {
+        cle: Math.random().toString(36).slice(2),
+        description: `Location — ${loc.machines?.nom ?? loc.fournisseur_nom ?? "machine"}`,
+        quantite: "1",
+        unite: "unité",
+        prixUnitaire: String(loc.montant_total),
+      },
+    ]);
+  }
+
+  function set(index: number, ligne: LigneFacture) {
+    const next = [...lignes];
+    next[index] = ligne;
+    setLignes(next);
+  }
+
+  const sousTotal = lignes.reduce(
+    (sum, l) => sum + (parseFloat(l.quantite) || 0) * (parseFloat(l.prixUnitaire) || 0),
+    0
+  );
+  const taxes = sousTotal * (parseFloat(tauxTaxes) || 0);
+  const total = sousTotal + taxes;
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+
+    const lignesValides = lignes.filter((l) => l.description.trim());
+    if (lignesValides.length === 0) {
+      setError("Ajoutez au moins une ligne.");
+      return;
+    }
+
+    setLoading(true);
+
+    const { data: userData } = await supabase.auth.getUser();
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("organization_id, id")
+      .eq("id", userData.user!.id)
+      .single();
+
+    if (!profile) {
+      setError("Profil introuvable.");
+      setLoading(false);
+      return;
+    }
+
+    const { data: numero, error: numeroErr } = await supabase.rpc("next_invoice_number");
+    if (numeroErr || !numero) {
+      setError("Impossible de générer le numéro de facture.");
+      setLoading(false);
+      return;
+    }
+
+    const { data: facture, error: factureErr } = await supabase
+      .from("invoices")
+      .insert({
+        organization_id: profile.organization_id,
+        numero,
+        project_id: projectId || null,
+        client_id: clientId,
+        submission_id: submissionId || null,
+        date_echeance: dateEcheance || null,
+        taux_taxes: parseFloat(tauxTaxes) || 0,
+        sous_total: sousTotal,
+        total,
+        notes: notes || null,
+        created_by: profile.id,
+      })
+      .select("id")
+      .single();
+
+    if (factureErr || !facture) {
+      setError(factureErr?.message ?? "Erreur lors de la création.");
+      setLoading(false);
+      return;
+    }
+
+    const items = lignesValides.map((l, i) => ({
+      invoice_id: facture.id,
+      organization_id: profile.organization_id,
+      description: l.description,
+      quantite: parseFloat(l.quantite) || 1,
+      unite: l.unite,
+      prix_unitaire: parseFloat(l.prixUnitaire) || 0,
+      sous_total: (parseFloat(l.quantite) || 0) * (parseFloat(l.prixUnitaire) || 0),
+      ordre: i,
+    }));
+
+    const { error: itemsErr } = await supabase.from("invoice_items").insert(items);
+
+    setLoading(false);
+
+    if (itemsErr) {
+      setError(itemsErr.message);
+      return;
+    }
+
+    router.push(`/factures/${facture.id}`);
+  }
+
+  return (
+    <div className="max-w-3xl">
+      <h1 className="font-display text-2xl text-slate-100 mb-6">Nouvelle facture</h1>
+
+      <form onSubmit={handleSubmit} className="space-y-5">
+        <div className="card p-5 grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="label">Projet</label>
+            <select className="input" value={projectId} onChange={(e) => { setProjectId(e.target.value); setSubmissionId(""); }}>
+              <option value="">— Aucun —</option>
+              {projets.map((p) => (
+                <option key={p.id} value={p.id}>{p.nom}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="label">Importer depuis une soumission</label>
+            <select className="input" value={submissionId} onChange={(e) => importerSoumission(e.target.value)} disabled={!projectId}>
+              <option value="">— Aucune —</option>
+              {soumissions.map((s) => (
+                <option key={s.id} value={s.id}>{s.numero}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="label">Date d&apos;échéance</label>
+            <input type="date" className="input" value={dateEcheance} onChange={(e) => setDateEcheance(e.target.value)} />
+          </div>
+          <div>
+            <label className="label">Taux de taxes</label>
+            <input type="number" step="0.00001" className="input" value={tauxTaxes} onChange={(e) => setTauxTaxes(e.target.value)} />
+          </div>
+        </div>
+
+        {locationsMachines.length > 0 && (
+          <div className="card p-4">
+            <p className="label mb-2">Coûts de location de machines liés à ce projet</p>
+            <div className="flex flex-wrap gap-2">
+              {locationsMachines.map((loc) => (
+                <button
+                  key={loc.id}
+                  type="button"
+                  onClick={() => ajouterLigneLocation(loc)}
+                  className="btn-secondary text-xs"
+                >
+                  + {loc.machines?.nom ?? loc.fournisseur_nom} (
+                  {Number(loc.montant_total).toLocaleString("fr-CA", { style: "currency", currency: "CAD" })})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-lg text-slate-100">Lignes de facture</h2>
+            <button type="button" onClick={() => setLignes([...lignes, nouvelleLigne()])} className="btn-secondary text-sm">
+              + Ajouter une ligne
+            </button>
+          </div>
+
+          {lignes.map((l, i) => (
+            <div key={l.cle} className="card p-4 flex flex-wrap items-end gap-3">
+              <div className="flex-1 min-w-[200px]">
+                <label className="label">Description</label>
+                <input className="input" value={l.description} onChange={(e) => set(i, { ...l, description: e.target.value })} />
+              </div>
+              <div className="w-24">
+                <label className="label">Qté</label>
+                <input type="number" step="0.01" className="input" value={l.quantite} onChange={(e) => set(i, { ...l, quantite: e.target.value })} />
+              </div>
+              <div className="w-28">
+                <label className="label">Unité</label>
+                <input className="input" value={l.unite} onChange={(e) => set(i, { ...l, unite: e.target.value })} />
+              </div>
+              <div className="w-32">
+                <label className="label">Prix unit. ($)</label>
+                <input type="number" step="0.01" className="input" value={l.prixUnitaire} onChange={(e) => set(i, { ...l, prixUnitaire: e.target.value })} />
+              </div>
+              <div className="w-28 text-right text-sm text-org font-semibold pb-2">
+                {((parseFloat(l.quantite) || 0) * (parseFloat(l.prixUnitaire) || 0)).toLocaleString("fr-CA", { style: "currency", currency: "CAD" })}
+              </div>
+              <button type="button" onClick={() => setLignes(lignes.filter((_, idx) => idx !== i))} className="text-slate-500 hover:text-red-400 text-sm pb-2">
+                Retirer
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="card p-5">
+          <label className="label">Notes</label>
+          <textarea className="input mb-4" rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} />
+
+          <div className="space-y-1 text-sm border-t border-slate-800 pt-4">
+            <div className="flex justify-between text-slate-400">
+              <span>Sous-total</span>
+              <span>{sousTotal.toLocaleString("fr-CA", { style: "currency", currency: "CAD" })}</span>
+            </div>
+            <div className="flex justify-between text-slate-400">
+              <span>Taxes</span>
+              <span>{taxes.toLocaleString("fr-CA", { style: "currency", currency: "CAD" })}</span>
+            </div>
+            <div className="flex justify-between text-lg font-semibold text-slate-100 pt-1">
+              <span>Total</span>
+              <span className="text-org">{total.toLocaleString("fr-CA", { style: "currency", currency: "CAD" })}</span>
+            </div>
+          </div>
+        </div>
+
+        {error && (
+          <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/30 rounded px-3 py-2">
+            {error}
+          </p>
+        )}
+
+        <div className="flex gap-3 pb-6">
+          <button type="submit" disabled={loading} className="btn-primary">
+            {loading ? "Enregistrement..." : "Créer la facture"}
+          </button>
+          <button type="button" onClick={() => router.back()} className="btn-secondary">
+            Annuler
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
